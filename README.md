@@ -1,5 +1,7 @@
 # frdb - Turso Database Explorer & GUI Client
 
+**Live Demo**: [https://frenda-s.github.io/frdb/](https://frenda-s.github.io/frdb/)
+
 `frdb` is a lightweight, web-based graphical user interface (GUI) and SQL runner for Turso and libSQL databases. It allows developers and administrators to manage database profiles, inspect table structures, browse rows with pagination, and execute raw SQL queries directly from their web browser.
 
 The project is built as a client-side web application capable of 100% static export, making it deployable on any web host without needing a backend server or database infrastructure.
@@ -48,7 +50,7 @@ The project is built as a client-side web application capable of 100% static exp
 
 1. Clone the repository:
    ```bash
-   git clone <repository-url>
+   git clone https://github.com/frenda-s/frdb.git
    cd frdb
    ```
 
