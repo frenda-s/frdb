@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { fetchTables, fetchTableData, executeRawSql } from '@/lib/turso';
+import { fetchTables, fetchTableData, executeRawSql, insertRow, updateRow, deleteRow, getRowIdentifier } from '@/lib/turso';
 import {
   Database,
   Plus,
@@ -21,6 +21,9 @@ import {
   Sparkles,
   Terminal,
   Server,
+  Pencil,
+  KeyRound,
+  Loader2,
 } from 'lucide-react';
 
 interface Profile {
@@ -47,6 +50,49 @@ interface TableDataResponse {
   pageSize: number;
   totalPages: number;
   rows: Record<string, any>[];
+}
+
+type RowFormField = { text: string; isNull: boolean };
+type RowModalState = { mode: 'insert' | 'edit'; row: Record<string, any> | null };
+
+/** Coerce user text input into a DB value based on the column's declared affinity. */
+function parseCellValue(raw: string, declType: string | null | undefined, colName: string): any {
+  const t = (declType || '').toUpperCase();
+  const trimmed = raw.trim();
+
+  if (trimmed.toLowerCase() === 'null') return null;
+
+  if (t.includes('INT')) {
+    if (trimmed === '') return null;
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      throw new Error(`Invalid integer for column "${colName}": "${raw}"`);
+    }
+    return Number(trimmed);
+  }
+
+  if (t.includes('REAL') || t.includes('FLOA') || t.includes('DOUB') || t.includes('NUM') || t.includes('DEC')) {
+    if (trimmed === '') return null;
+    const n = Number(trimmed);
+    if (Number.isNaN(n)) {
+      throw new Error(`Invalid number for column "${colName}": "${raw}"`);
+    }
+    return n;
+  }
+
+  if (t.includes('BOOL')) {
+    if (trimmed === '') return null;
+    const low = trimmed.toLowerCase();
+    if (low === 'true' || low === '1') return 1;
+    if (low === 'false' || low === '0') return 0;
+    throw new Error(`Invalid boolean for column "${colName}": "${raw}"`);
+  }
+
+  // TEXT / CHAR / CLOB / BLOB / untyped → keep as string
+  return raw;
+}
+
+function primaryKeyColumns(cols: TableColumn[]): TableColumn[] {
+  return cols.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
 }
 
 const renderSqlHighlighted = (code: string) => {
@@ -135,6 +181,11 @@ export default function FrdbDashboard() {
 
   // Cell Modal
   const [cellModalValue, setCellModalValue] = useState<string | null>(null);
+
+  // Row Insert / Edit Modal
+  const [rowModal, setRowModal] = useState<RowModalState | null>(null);
+  const [rowForm, setRowForm] = useState<Record<string, RowFormField>>({});
+  const [savingRow, setSavingRow] = useState(false);
 
   // Common UI State
   const [loadingTables, setLoadingTables] = useState(false);
@@ -269,9 +320,163 @@ export default function FrdbDashboard() {
     }
   };
 
+  const openInsertRow = () => {
+    if (!tableData) return;
+    const form: Record<string, RowFormField> = {};
+    tableData.columns.forEach((col) => {
+      form[col.name] = { text: '', isNull: false };
+    });
+    setRowForm(form);
+    setRowModal({ mode: 'insert', row: null });
+  };
+
+  const openEditRow = (row: Record<string, any>) => {
+    if (!tableData) return;
+    if (primaryKeyColumns(tableData.columns).length === 0) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Table has no primary key — cannot edit rows. Use the SQL Runner instead.',
+      });
+      return;
+    }
+    const form: Record<string, RowFormField> = {};
+    tableData.columns.forEach((col) => {
+      const val = row[col.name];
+      if (val === null || val === undefined) {
+        form[col.name] = { text: '', isNull: true };
+      } else if (typeof val === 'object') {
+        form[col.name] = { text: JSON.stringify(val), isNull: false };
+      } else {
+        form[col.name] = { text: String(val), isNull: false };
+      }
+    });
+    setRowForm(form);
+    setRowModal({ mode: 'edit', row });
+  };
+
+  const closeRowModal = () => {
+    if (savingRow) return;
+    setRowModal(null);
+    setRowForm({});
+  };
+
+  const updateRowFormField = (name: string, patch: Partial<RowFormField>) => {
+    setRowForm((prev) => ({
+      ...prev,
+      [name]: { ...(prev[name] || { text: '', isNull: false }), ...patch },
+    }));
+  };
+
+  const handleSaveRow = async () => {
+    if (!activeProfile || !tableData || !rowModal) return;
+    const { mode, row } = rowModal;
+    const columns = tableData.columns;
+    setSavingRow(true);
+    setStatusMessage(null);
+    try {
+      if (mode === 'insert') {
+        const values = columns.map((col) => {
+          const f = rowForm[col.name];
+          if (!f || f.isNull) return null;
+          return parseCellValue(f.text, col.type, col.name);
+        });
+        const res = await insertRow(
+          activeProfile.url,
+          activeProfile.authToken,
+          tableData.tableName,
+          columns.map((c) => c.name),
+          values
+        );
+        setRowModal(null);
+        setRowForm({});
+        setStatusMessage({
+          type: 'success',
+          text: `Inserted ${res.rowsAffected ?? 1} row(s) into "${tableData.tableName}"`,
+        });
+        // New rows land at the end → jump to last page
+        await handleSelectTable(tableData.tableName, Math.max(1, tableData.totalPages));
+      } else {
+        const ident = row ? getRowIdentifier(columns, row) : null;
+        if (!ident) {
+          setStatusMessage({ type: 'error', text: 'Cannot update: table has no primary key.' });
+          return;
+        }
+        const setColumns: string[] = [];
+        const setValues: any[] = [];
+        columns.forEach((col) => {
+          if (col.pk > 0) return;
+          const f = rowForm[col.name];
+          setColumns.push(col.name);
+          setValues.push(!f || f.isNull ? null : parseCellValue(f.text, col.type, col.name));
+        });
+        const res = await updateRow(
+          activeProfile.url,
+          activeProfile.authToken,
+          tableData.tableName,
+          ident.whereSql,
+          ident.args,
+          setColumns,
+          setValues
+        );
+        setRowModal(null);
+        setRowForm({});
+        if (res.rowsAffected === 0) {
+          setStatusMessage({
+            type: 'error',
+            text: 'No rows updated — row may have been deleted or primary key changed by another client.',
+          });
+        } else {
+          setStatusMessage({
+            type: 'success',
+            text: `Updated ${res.rowsAffected} row(s) in "${tableData.tableName}"`,
+          });
+        }
+        await handleSelectTable(tableData.tableName, tableData.page);
+      }
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err?.message || 'Failed to save row' });
+    } finally {
+      setSavingRow(false);
+    }
+  };
+
+  const handleDeleteRow = async (row: Record<string, any>) => {
+    if (!activeProfile || !tableData) return;
+    const ident = getRowIdentifier(tableData.columns, row);
+    if (!ident) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Cannot delete: table has no primary key. Use the SQL Runner instead.',
+      });
+      return;
+    }
+    if (!confirm(`Delete this row from "${tableData.tableName}"?\n\nWHERE ${ident.whereSql}`)) return;
+    try {
+      const res = await deleteRow(
+        activeProfile.url,
+        activeProfile.authToken,
+        tableData.tableName,
+        ident.whereSql,
+        ident.args
+      );
+      if (res.rowsAffected === 0) {
+        setStatusMessage({ type: 'error', text: 'Row not found — it may already have been deleted.' });
+      } else {
+        setStatusMessage({ type: 'success', text: `Deleted ${res.rowsAffected} row(s) from "${tableData.tableName}"` });
+      }
+      // If the last row on the page was removed, step back one page
+      const goTo = tableData.rows.length === 1 && tableData.page > 1 ? tableData.page - 1 : tableData.page;
+      await handleSelectTable(tableData.tableName, goTo);
+    } catch (err: any) {
+      setStatusMessage({ type: 'error', text: err?.message || 'Failed to delete row' });
+    }
+  };
+
   const filteredTables = tables.filter((t) =>
     t.toLowerCase().includes(tableSearch.toLowerCase())
   );
+
+  const tableHasPk = tableData ? primaryKeyColumns(tableData.columns).length > 0 : false;
 
   const fillProjectEnvSample = () => {
     setNewProfileName('Demo Turso DB');
@@ -499,10 +704,19 @@ export default function FrdbDashboard() {
                         </span>
                       </div>
 
-                      {/* PAGINATION */}
-                      <div className="flex items-center gap-3">
-                        <span className="text-xs text-zinc-400 font-mono">
-                          Page {tableData.page} of {tableData.totalPages}
+                      {/* NEW ROW + PAGINATION */}
+                      <div className="flex items-center gap-4">
+                        <button
+                          onClick={openInsertRow}
+                          className="flex items-center gap-1.5 text-xs bg-[#007aff] hover:bg-[#0066cc] active:scale-95 text-white font-medium px-3 py-1.5 rounded-md shadow-sm transition"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          New Row
+                        </button>
+                        <div className="h-6 w-px bg-zinc-800" />
+                        <div className="flex items-center gap-3">
+                          <span className="text-xs text-zinc-400 font-mono">
+                            Page {tableData.page} of {tableData.totalPages}
                         </span>
                         <div className="flex gap-1">
                           <button
@@ -519,6 +733,7 @@ export default function FrdbDashboard() {
                           >
                             <ChevronRight className="w-4 h-4" />
                           </button>
+                        </div>
                         </div>
                       </div>
                     </div>
@@ -546,6 +761,9 @@ export default function FrdbDashboard() {
                                   </div>
                                 </th>
                               ))}
+                              <th className="p-2.5 text-center text-zinc-500 font-sans w-24">
+                                {tableHasPk ? 'Actions' : 'Actions *'}
+                              </th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-zinc-800/60 text-zinc-200">
@@ -570,12 +788,46 @@ export default function FrdbDashboard() {
                                     </td>
                                   );
                                 })}
+                                <td className="p-1.5 border-l border-zinc-800/60 text-center whitespace-nowrap">
+                                  <div className="flex items-center justify-center gap-0.5">
+                                    <button
+                                      title={
+                                        tableHasPk
+                                          ? 'Edit Row'
+                                          : 'Table has no primary key — editing disabled (use SQL Runner)'
+                                      }
+                                      disabled={!tableHasPk}
+                                      onClick={() => openEditRow(row)}
+                                      className="p-1.5 rounded-md text-zinc-400 hover:bg-[#007aff]/20 hover:text-[#3b99ff] disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-zinc-400 transition"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      title={
+                                        tableHasPk
+                                          ? 'Delete Row'
+                                          : 'Table has no primary key — delete disabled (use SQL Runner)'
+                                      }
+                                      disabled={!tableHasPk}
+                                      onClick={() => handleDeleteRow(row)}
+                                      className="p-1.5 rounded-md text-zinc-400 hover:bg-rose-500/20 hover:text-rose-400 disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-zinc-400 transition"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
                               </tr>
                             ))}
                             {tableData.rows.length === 0 && (
                               <tr>
-                                <td colSpan={tableData.columns.length + 1} className="p-12 text-center text-zinc-500 italic">
-                                  Table is empty
+                                <td colSpan={tableData.columns.length + 2} className="p-12 text-center">
+                                  <div className="text-zinc-500 italic mb-1">Table is empty</div>
+                                  <button
+                                    onClick={openInsertRow}
+                                    className="text-xs text-[#3b99ff] hover:underline font-medium"
+                                  >
+                                    + Insert first row
+                                  </button>
                                 </td>
                               </tr>
                             )}
@@ -850,6 +1102,128 @@ export default function FrdbDashboard() {
               >
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MACOS DIALOG MODAL 3: ROW INSERT / EDIT */}
+      {rowModal && tableData && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-150">
+          <div className="bg-[#222226] border border-zinc-700/60 rounded-2xl w-full max-w-2xl p-5 shadow-2xl flex flex-col max-h-[85vh]">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3 mb-4">
+              <div>
+                <h3 className="text-sm font-bold text-zinc-100 flex items-center gap-2">
+                  {rowModal.mode === 'insert' ? (
+                    <Plus className="w-4 h-4 text-[#007aff]" />
+                  ) : (
+                    <Pencil className="w-4 h-4 text-[#007aff]" />
+                  )}
+                  {rowModal.mode === 'insert' ? 'Insert Row' : 'Edit Row'}
+                </h3>
+                <p className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                  {tableData.tableName}
+                  {rowModal.mode === 'edit' && !tableHasPk ? ' (no primary key — editing disabled)' : ''}
+                </p>
+              </div>
+              <button
+                onClick={closeRowModal}
+                disabled={savingRow}
+                className="text-zinc-400 hover:text-white p-1 hover:bg-zinc-800 rounded-full transition disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto pr-1 space-y-3 min-h-0">
+              {tableData.columns.map((col) => {
+                const field = rowForm[col.name] || { text: '', isNull: false };
+                const isPkReadonly = rowModal.mode === 'edit' && col.pk > 0;
+                const originalVal = rowModal.row ? rowModal.row[col.name] : undefined;
+                return (
+                  <div key={col.name}>
+                    <div className="flex items-center gap-2 mb-1">
+                      <span className="text-xs font-medium text-zinc-200 font-sans">{col.name}</span>
+                      <span className="text-[10px] text-zinc-500 bg-zinc-900 px-1.5 py-0.5 rounded uppercase font-mono border border-zinc-800">
+                        {col.type || 'TEXT'}
+                      </span>
+                      {col.pk > 0 && (
+                        <span className="inline-flex items-center gap-1 text-[10px] text-amber-400/90 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/30 font-mono">
+                          <KeyRound className="w-3 h-3" />
+                          PK
+                        </span>
+                      )}
+                    </div>
+
+                    {isPkReadonly ? (
+                      <div className="w-full bg-zinc-900/70 border border-zinc-700/50 rounded-lg px-3 py-2 text-zinc-500 font-mono text-xs flex items-center justify-between">
+                        <span className="truncate">
+                          {originalVal === null || originalVal === undefined
+                            ? 'NULL'
+                            : typeof originalVal === 'object'
+                              ? JSON.stringify(originalVal)
+                              : String(originalVal)}
+                        </span>
+                        <span className="text-[10px] text-zinc-600 italic font-sans shrink-0 ml-2">read-only</span>
+                      </div>
+                    ) : (
+                      <div className="flex items-stretch gap-2">
+                        <input
+                          type="text"
+                          value={field.isNull ? '' : field.text}
+                          disabled={field.isNull || savingRow}
+                          placeholder={field.isNull ? 'NULL' : col.type && /INT|REAL|NUM|DEC|BOOL/i.test(col.type) ? 'value…' : 'value'}
+                          onChange={(e) => updateRowFormField(col.name, { text: e.target.value, isNull: false })}
+                          className="flex-1 bg-zinc-900/90 border border-zinc-700/70 rounded-lg px-3 py-2 text-zinc-100 font-mono text-xs placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-[#007aff] disabled:opacity-50 disabled:cursor-not-allowed"
+                        />
+                        <button
+                          type="button"
+                          disabled={savingRow}
+                          onClick={() => updateRowFormField(col.name, { isNull: !field.isNull })}
+                          className={`px-3 py-1.5 rounded-lg border text-[11px] font-medium transition shrink-0 ${
+                            field.isNull
+                              ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                              : 'bg-zinc-800 border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          NULL
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-4 mt-4 border-t border-zinc-800 flex items-center justify-between">
+              <p className="text-[11px] text-zinc-500 font-sans">
+                {rowModal.mode === 'insert'
+                  ? 'Leave primary key empty to auto-assign (if autoincrement).'
+                  : 'Primary key is read-only and used to identify the row.'}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  onClick={closeRowModal}
+                  disabled={savingRow}
+                  className="px-3.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs font-medium transition disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSaveRow}
+                  disabled={savingRow}
+                  className="flex items-center gap-1.5 px-4 py-1.5 bg-[#007aff] hover:bg-[#0066cc] text-white text-xs font-medium rounded-lg shadow-sm transition disabled:opacity-60"
+                >
+                  {savingRow ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : rowModal.mode === 'insert' ? (
+                    <Plus className="w-3.5 h-3.5" />
+                  ) : (
+                    <Pencil className="w-3.5 h-3.5" />
+                  )}
+                  {rowModal.mode === 'insert' ? 'Insert Row' : 'Save Changes'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

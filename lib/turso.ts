@@ -1,5 +1,67 @@
 import { createClient, Client } from '@libsql/client/web';
 
+function sanitizeTableName(tableName: string): string {
+  return tableName.replace(/[^a-zA-Z0-9_]/g, '');
+}
+
+/** Row identity = primary key columns (`IS ?` handles NULL-safe equality). */
+export function getRowIdentifier(columns: { name: string; pk: number }[], row: Record<string, any>): { whereSql: string; args: any[]; columnNames: string[] } | null {
+  const pkCols = columns.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
+  if (pkCols.length === 0) return null;
+  return {
+    whereSql: pkCols.map((c) => `"${c.name}" IS ?`).join(' AND '),
+    args: pkCols.map((c) => row[c.name]),
+    columnNames: pkCols.map((c) => c.name),
+  };
+}
+
+export async function insertRow(url: string, authToken: string, tableName: string, columns: string[], values: any[]) {
+  const client = getTursoClient(url, authToken);
+  try {
+    const quoted = columns.map((c) => `"${c}"`).join(', ');
+    const placeholders = columns.map(() => '?').join(', ');
+    return await client.execute({
+      sql: `INSERT INTO "${sanitizeTableName(tableName)}" (${quoted}) VALUES (${placeholders});`,
+      args: values,
+    });
+  } finally {
+    client.close();
+  }
+}
+
+export async function updateRow(
+  url: string,
+  authToken: string,
+  tableName: string,
+  pkWhereSql: string,
+  pkArgs: any[],
+  setColumns: string[],
+  setValues: any[]
+) {
+  const client = getTursoClient(url, authToken);
+  try {
+    const sets = setColumns.map((c) => `"${c}" = ?`).join(', ');
+    return await client.execute({
+      sql: `UPDATE "${sanitizeTableName(tableName)}" SET ${sets} WHERE ${pkWhereSql};`,
+      args: [...setValues, ...pkArgs],
+    });
+  } finally {
+    client.close();
+  }
+}
+
+export async function deleteRow(url: string, authToken: string, tableName: string, pkWhereSql: string, pkArgs: any[]) {
+  const client = getTursoClient(url, authToken);
+  try {
+    return await client.execute({
+      sql: `DELETE FROM "${sanitizeTableName(tableName)}" WHERE ${pkWhereSql};`,
+      args: pkArgs,
+    });
+  } finally {
+    client.close();
+  }
+}
+
 export function getTursoClient(url: string, authToken: string): Client {
   let cleanUrl = url.trim();
   if (cleanUrl.startsWith('libsql://')) {
