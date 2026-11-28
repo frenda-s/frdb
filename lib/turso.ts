@@ -145,6 +145,75 @@ export async function fetchTableData(
   }
 }
 
+export interface ForeignKeyInfo {
+  id: number;
+  seq: number;
+  table: string;
+  from: string;
+  to: string;
+  onUpdate: string;
+  onDelete: string;
+}
+
+export interface SchemaTable {
+  name: string;
+  columns: TableColumn[];
+  foreignKeys: ForeignKeyInfo[];
+}
+
+export async function fetchDatabaseSchema(url: string, authToken: string): Promise<SchemaTable[]> {
+  const client = getTursoClient(url, authToken);
+  try {
+    const tablesResult = await client.execute(`
+      SELECT name FROM sqlite_master 
+      WHERE type='table' 
+        AND name NOT LIKE 'sqlite_%' 
+        AND name NOT LIKE '_prisma_%'
+      ORDER BY name ASC;
+    `);
+    const tableNames = tablesResult.rows.map((row) => String(row.name));
+
+    const schemas = await Promise.all(
+      tableNames.map(async (tableName) => {
+        const safeTable = sanitizeTableName(tableName);
+        const [colRes, fkRes] = await Promise.all([
+          client.execute(`PRAGMA table_info("${safeTable}");`),
+          client.execute(`PRAGMA foreign_key_list("${safeTable}");`),
+        ]);
+
+        const columns: TableColumn[] = colRes.rows.map((row) => ({
+          cid: Number(row.cid),
+          name: String(row.name),
+          type: String(row.type || ''),
+          notnull: Number(row.notnull),
+          dflt_value: row.dflt_value,
+          pk: Number(row.pk),
+        }));
+
+        const foreignKeys: ForeignKeyInfo[] = fkRes.rows.map((row) => ({
+          id: Number(row.id),
+          seq: Number(row.seq),
+          table: String(row.table),
+          from: String(row.from),
+          to: String(row.to || ''),
+          onUpdate: String(row.on_update || ''),
+          onDelete: String(row.on_delete || ''),
+        }));
+
+        return {
+          name: tableName,
+          columns,
+          foreignKeys,
+        };
+      })
+    );
+
+    return schemas;
+  } finally {
+    client.close();
+  }
+}
+
 export async function executeRawSql(url: string, authToken: string, queryText: string) {
   const startTime = Date.now();
   const client = getTursoClient(url, authToken);

@@ -1,7 +1,8 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { fetchTables, fetchTableData, executeRawSql, insertRow, updateRow, deleteRow, getRowIdentifier } from '@/lib/turso';
+import { fetchTables, fetchTableData, fetchDatabaseSchema, SchemaTable, executeRawSql, insertRow, updateRow, deleteRow, getRowIdentifier } from '@/lib/turso';
+import SchemaDiagram from '@/app/components/SchemaDiagram';
 import {
   Database,
   Plus,
@@ -24,6 +25,7 @@ import {
   Pencil,
   KeyRound,
   Loader2,
+  GitFork,
 } from 'lucide-react';
 
 interface Profile {
@@ -158,7 +160,9 @@ export default function FrdbDashboard() {
   const [newProfileToken, setNewProfileToken] = useState('');
 
   // Navigation & View State
-  const [activeTab, setActiveTab] = useState<'explorer' | 'query'>('explorer');
+  const [activeTab, setActiveTab] = useState<'explorer' | 'query' | 'diagram'>('explorer');
+  const [schemaTables, setSchemaTables] = useState<SchemaTable[]>([]);
+  const [loadingSchema, setLoadingSchema] = useState(false);
   const [tables, setTables] = useState<string[]>([]);
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState('');
@@ -606,7 +610,27 @@ export default function FrdbDashboard() {
                   }`}
                 >
                   <Code2 className="w-3.5 h-3.5" />
-                  <span>SQL Runner</span>
+                  <span>SQL</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setActiveTab('diagram');
+                    if (activeProfile && schemaTables.length === 0) {
+                      setLoadingSchema(true);
+                      fetchDatabaseSchema(activeProfile.url, activeProfile.authToken)
+                        .then(setSchemaTables)
+                        .catch((err) => setStatusMessage({ type: 'error', text: err?.message || 'Failed to load schema' }))
+                        .finally(() => setLoadingSchema(false));
+                    }
+                  }}
+                  className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition ${
+                    activeTab === 'diagram'
+                      ? 'bg-zinc-800 text-white shadow-sm border border-zinc-700/50'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <GitFork className="w-3.5 h-3.5" />
+                  <span>Diagram</span>
                 </button>
               </div>
             </div>
@@ -846,6 +870,25 @@ export default function FrdbDashboard() {
             )}
 
             {/* TAB 2: SQL RUNNER */}
+            {activeTab === 'diagram' && (
+              <SchemaDiagram
+                tables={schemaTables}
+                loading={loadingSchema}
+                onRefresh={() => {
+                  if (!activeProfile) return;
+                  setLoadingSchema(true);
+                  fetchDatabaseSchema(activeProfile.url, activeProfile.authToken)
+                    .then(setSchemaTables)
+                    .catch((err) => setStatusMessage({ type: 'error', text: err?.message || 'Failed to load schema' }))
+                    .finally(() => setLoadingSchema(false));
+                }}
+                onSelectTable={(tableName) => {
+                  setActiveTab('explorer');
+                  handleSelectTable(tableName, 1);
+                }}
+              />
+            )}
+
             {activeTab === 'query' && (
               <div className="flex-1 flex flex-col overflow-hidden p-4 gap-4">
                 {/* MACOS CODE EDITOR PANEL */}
